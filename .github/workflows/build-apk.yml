@@ -1,0 +1,1151 @@
+# GHbuilder — এই ফাইলটি প্যানেল আপনার private repo-তে নিজে থেকে বসায়। হাতে বদলাবেন না।
+name: build-apk
+run-name: ${{ inputs.run_label || inputs.build_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: "Build identifier (UUID)"
+        required: true
+        type: string
+      run_label:
+        description: "Short display label"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ghbuilder-${{ inputs.build_id }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      BUILD_ID: ${{ inputs.build_id }}
+      RUN_LABEL: ${{ inputs.run_label }}
+      BUILD_DIR: builds/${{ inputs.build_id }}
+      HAS_KS: ${{ secrets.KEYSTORE_B64 != '' && 'yes' || 'no' }}
+      GIT_AUTHOR_NAME: "ghbuilder-bot"
+      GIT_AUTHOR_EMAIL: "ghbuilder-bot@users.noreply.github.com"
+      GIT_COMMITTER_NAME: "ghbuilder-bot"
+      GIT_COMMITTER_EMAIL: "ghbuilder-bot@users.noreply.github.com"
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Validate build input & reassemble chunks
+        run: |
+          set -euo pipefail
+          if ! [[ "$BUILD_ID" =~ ^[0-9a-f-]{36}$ ]]; then
+            echo "::error::বিল্ড ID সঠিক নয়"
+            exit 1
+          fi
+          if [ ! -d "$BUILD_DIR" ]; then
+            echo "::error::প্রজেক্ট ফোল্ডার পাওয়া যায়নি: $BUILD_DIR"
+            exit 1
+          fi
+          python3 - "$BUILD_DIR" << 'PYEOF'
+          import os, re, sys
+          root = sys.argv[1]
+          groups = {}
+          for dirpath, _, filenames in os.walk(root):
+            for fn in filenames:
+              m = re.match(r'^(.+)\.part(\d{3,})$', fn)
+              if m:
+                base = os.path.join(dirpath, m.group(1))
+                groups.setdefault(base, []).append((int(m.group(2)), os.path.join(dirpath, fn)))
+          for base, parts in groups.items():
+            parts.sort()
+            with open(base, 'wb') as out:
+              for _, p in parts:
+                with open(p, 'rb') as inp:
+                  while True:
+                    buf = inp.read(1024 * 1024)
+                    if not buf:
+                      break
+                    out.write(buf)
+                os.remove(p)
+            print(f"Reassembled {base} from {len(parts)} parts")
+          PYEOF
+
+      - name: Unpack ZIP and detect project type
+        id: detect
+        run: |
+          set -euo pipefail
+          SRC="$BUILD_DIR/source.zip"
+          WEB_DEST="$BUILD_DIR/app/src/main/assets/www"
+          FROM_ZIP="no"
+          WORK_ROOT="$RUNNER_TEMP/work"
+          rm -rf "$WORK_ROOT"
+          mkdir -p "$WORK_ROOT"
+
+          if [ -f "$SRC" ]; then
+            FROM_ZIP="yes"
+            python3 - "$SRC" "$WORK_ROOT" << 'PYEOF'
+          import os, stat, sys, zipfile
+
+          src, dest = sys.argv[1], os.path.abspath(sys.argv[2])
+          with zipfile.ZipFile(src, 'r') as zf:
+            for info in zf.infolist():
+              mode = info.external_attr >> 16
+              if stat.S_ISLNK(mode):
+                print(f"Skipping symlink: {info.filename}")
+                continue
+              name = info.filename.replace('\\', '/')
+              parts = [p for p in name.split('/') if p not in ('', '.', '..')]
+              if not parts or parts[0] == '__MACOSX':
+                continue
+              out_path = os.path.abspath(os.path.join(dest, *parts))
+              if not out_path.startswith(dest + os.sep) and out_path != dest:
+                continue
+              if info.is_dir():
+                os.makedirs(out_path, exist_ok=True)
+              else:
+                os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                with zf.open(info, 'r') as inp, open(out_path, 'wb') as out:
+                  while True:
+                    buf = inp.read(1024 * 1024)
+                    if not buf:
+                      break
+                    out.write(buf)
+          PYEOF
+            rm -f "$SRC"
+          else
+            IS_WRAPPER=$(python3 - "$BUILD_DIR" << 'PYEOF'
+          import os, sys
+          b = sys.argv[1]
+          has_www = os.path.isdir(os.path.join(b, 'app', 'src', 'main', 'assets', 'www'))
+          has_ks = False
+          abg = os.path.join(b, 'app', 'build.gradle')
+          sg = os.path.join(b, 'settings.gradle')
+          if os.path.isfile(abg) and os.path.isfile(sg):
+            try:
+              if 'def ksPath = System.getenv("KS_PATH")' in open(abg, 'r', errors='ignore').read() and "rootProject.name = 'webapp'" in open(sg, 'r', errors='ignore').read():
+                has_ks = True
+            except Exception:
+              pass
+          print("yes" if (has_www or has_ks) else "no")
+          PYEOF
+            )
+            if [ "$IS_WRAPPER" = "yes" ]; then
+              echo "mode=webview" >> "$GITHUB_OUTPUT"
+              echo "target_dir=$BUILD_DIR" >> "$GITHUB_OUTPUT"
+              echo "root_dir=$BUILD_DIR" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            cp -a "$BUILD_DIR"/. "$WORK_ROOT"/
+            rm -rf "$WORK_ROOT/.ghbuilder-sign" "$WORK_ROOT/.ghbuilder-firebase" "$WORK_ROOT/.ghbuilder-meta.json"
+          fi
+
+          DETECT_INFO=$(python3 - "$WORK_ROOT" << 'PYEOF'
+          import os, shutil, sys
+          root = os.path.abspath(sys.argv[1])
+          skip = {'.git', 'node_modules', '.gradle', 'build', 'buildSrc', '.idea', '.dart_tool', '.ghbuilder-sign'}
+
+          def walk_dirs():
+            candidates = []
+            for dirpath, dirnames, filenames in os.walk(root):
+              dirnames[:] = [d for d in sorted(dirnames) if d not in skip]
+              rel = os.path.relpath(dirpath, root)
+              depth = 0 if rel == '.' else len(rel.split(os.sep))
+              fns = {f for f in filenames if f != '.ghbuilder-meta.json'}
+              candidates.append((depth, dirpath, fns))
+            candidates.sort(key=lambda x: x[0])
+            return candidates
+
+          dirs = walk_dirs()
+
+          for _, dp, files in dirs:
+            if 'pubspec.yaml' in files:
+              try:
+                txt = open(os.path.join(dp, 'pubspec.yaml'), 'r', errors='ignore').read()
+                if 'flutter:' in txt:
+                  print(f"flutter|{dp}|{dp}")
+                  sys.exit(0)
+              except Exception:
+                pass
+
+          for _, dp, files in dirs:
+            if 'settings.gradle' in files or 'settings.gradle.kts' in files:
+              print(f"native|{root}|{dp}")
+              sys.exit(0)
+          for _, dp, files in dirs:
+            if ('build.gradle' in files or 'build.gradle.kts' in files) and os.path.basename(dp) != 'app':
+              print(f"native|{root}|{dp}")
+              sys.exit(0)
+          for _, dp, files in dirs:
+            if 'build.gradle' in files or 'build.gradle.kts' in files:
+              print(f"native|{root}|{dp}")
+              sys.exit(0)
+
+          for depth, dp, files in dirs:
+            if 'package.json' in files:
+              print(f"web|{root}|{dp}")
+              sys.exit(0)
+
+          preferred = {'dist', 'build', 'www', 'public', 'out', 'docs'}
+          index_hits = []
+          html_hits = []
+          for depth, dp, files in dirs:
+            if 'index.html' in files:
+              bonus = 0 if os.path.basename(dp) in preferred or depth == 0 else 1
+              index_hits.append((depth, bonus, dp))
+            else:
+              for f in sorted(files):
+                if f.lower().endswith(('.html', '.htm')):
+                  html_hits.append((depth, dp, f))
+          if index_hits:
+            index_hits.sort(key=lambda x: (x[0] + x[1], x[0]))
+            print(f"web|{root}|{index_hits[0][2]}")
+            sys.exit(0)
+          if html_hits:
+            html_hits.sort(key=lambda x: x[0])
+            dp, f = html_hits[0][1], html_hits[0][2]
+            shutil.copy2(os.path.join(dp, f), os.path.join(dp, 'index.html'))
+            print(f"web|{root}|{dp}")
+            sys.exit(0)
+
+          items = []
+          for _, dp, files in dirs:
+            for f in sorted(files):
+              rel = os.path.relpath(os.path.join(dp, f), root).replace(os.sep, '/')
+              items.append(f'<li><a href="{rel}">{rel}</a></li>')
+          with open(os.path.join(root, 'index.html'), 'w', encoding='utf-8') as out:
+            out.write('<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>App</title></head><body><h2>Files</h2><ul>' + ''.join(items) + '</ul></body></html>')
+          print(f"web|{root}|{root}")
+          PYEOF
+          )
+
+          IFS='|' read -r MODE ROOT_DIR SRC_DIR <<< "$DETECT_INFO"
+          echo "Detected mode=$MODE root=$ROOT_DIR src=$SRC_DIR (from_zip=$FROM_ZIP)"
+
+          if [ "$MODE" = "native" ]; then
+            echo "mode=native" >> "$GITHUB_OUTPUT"
+            echo "target_dir=$SRC_DIR" >> "$GITHUB_OUTPUT"
+            echo "root_dir=$ROOT_DIR" >> "$GITHUB_OUTPUT"
+          elif [ "$MODE" = "flutter" ]; then
+            echo "mode=flutter" >> "$GITHUB_OUTPUT"
+            echo "target_dir=$SRC_DIR" >> "$GITHUB_OUTPUT"
+            echo "root_dir=$SRC_DIR" >> "$GITHUB_OUTPUT"
+          else
+            rm -rf "$WEB_DEST"
+            mkdir -p "$WEB_DEST"
+            tar --exclude='.git' --exclude='node_modules' --exclude='.github' -C "$SRC_DIR" -cf - . | tar -C "$WEB_DEST" -xf -
+            echo "mode=webview" >> "$GITHUB_OUTPUT"
+            echo "target_dir=$BUILD_DIR" >> "$GITHUB_OUTPUT"
+            echo "root_dir=$BUILD_DIR" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Inspect Android toolchain requirements
+        id: toolchain
+        run: |
+          set -euo pipefail
+          TARGET="${{ steps.detect.outputs.target_dir }}"
+          ROOT_DIR="${{ steps.detect.outputs.root_dir }}"
+          python3 - "$TARGET" "$ROOT_DIR" << 'PYEOF' >> "$GITHUB_OUTPUT"
+          import os, re, sys
+
+          roots = []
+          for r in sys.argv[1:]:
+            if r and os.path.isdir(r) and os.path.abspath(r) not in roots:
+              roots.append(os.path.abspath(r))
+
+          sdks = {"34"}
+          build_tools = set()
+          wrapper_ver = None
+          wrapper_str = None
+          has_wrapper_jar = False
+          agp_ver = None
+          java_ver = None
+
+          def parse_ver(s):
+            parts = [int(x) for x in s.split('.')]
+            while len(parts) < 3:
+              parts.append(0)
+            return tuple(parts[:3])
+
+          def min_gradle_for_agp(agp):
+            if agp >= (9, 1, 0): return (9, 3, 1), "9.3.1"
+            if agp >= (9, 0, 0): return (9, 1, 0), "9.1.0"
+            if agp >= (8, 13, 0): return (8, 14, 3), "8.14.3"
+            if agp >= (8, 11, 0): return (8, 13, 0), "8.13"
+            if agp >= (8, 9, 0): return (8, 11, 1), "8.11.1"
+            if agp >= (8, 7, 0): return (8, 9, 0), "8.9"
+            if agp >= (8, 5, 0): return (8, 7, 0), "8.7"
+            if agp >= (8, 4, 0): return (8, 6, 0), "8.6"
+            if agp >= (8, 3, 0): return (8, 4, 0), "8.4"
+            if agp >= (8, 2, 0): return (8, 2, 0), "8.2"
+            if agp >= (8, 0, 0): return (8, 0, 0), "8.0"
+            if agp >= (7, 4, 0): return (7, 5, 0), "7.5"
+            if agp >= (7, 0, 0): return (7, 4, 2), "7.4.2"
+            if agp >= (4, 2, 0): return (6, 9, 4), "6.9.4"
+            return (6, 7, 1), "6.7.1"
+
+          skip = {'.git', 'node_modules', '.gradle', 'build', '.dart_tool', '.ghbuilder-sign'}
+          seen_files = set()
+          for root in roots:
+            for dirpath, dirnames, filenames in os.walk(root):
+              dirnames[:] = [d for d in dirnames if d not in skip]
+              for fn in filenames:
+                fp = os.path.join(dirpath, fn)
+                if fp in seen_files:
+                  continue
+                seen_files.add(fp)
+                if fn == 'gradle-wrapper.jar':
+                  has_wrapper_jar = True
+                  continue
+                if not (fn in ('build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts', 'gradle.properties', 'gradle-wrapper.properties') or fn.endswith('.toml')):
+                  continue
+                try:
+                  txt = open(fp, 'r', errors='ignore').read()
+                except Exception:
+                  continue
+
+                for m in re.finditer(r'(?:compileSdk|compileSdkVersion)\s*(?:=|\(|\s)\s*["\']?(?:android-)?(\d{2})\b', txt):
+                  v = int(m.group(1))
+                  if 21 <= v <= 39:
+                    sdks.add(str(v))
+                for m in re.finditer(r'compileSdk\s*\{[^}]*?\brelease\(\s*(\d{2})\s*\)', txt, re.S):
+                  v = int(m.group(1))
+                  if 21 <= v <= 39:
+                    sdks.add(str(v))
+                if fn.endswith('.toml'):
+                  for m in re.finditer(r'(?i)(?:compileSdk|compile-sdk|compile_sdk)\s*=\s*["\']?(\d{2})\b', txt):
+                    v = int(m.group(1))
+                    if 21 <= v <= 39:
+                      sdks.add(str(v))
+
+                for m in re.finditer(r'buildToolsVersion\s*(?:=|\(|\s)\s*["\'](\d+\.\d+\.\d+)["\']', txt):
+                  build_tools.add(m.group(1))
+
+                if fn == 'gradle-wrapper.properties':
+                  gm = re.search(r'gradle-(\d+\.\d+(?:\.\d+)?)', txt)
+                  if gm:
+                    gv = parse_ver(gm.group(1))
+                    if wrapper_ver is None or gv > wrapper_ver:
+                      wrapper_ver = gv
+                      wrapper_str = gm.group(1)
+
+                for pat in (
+                  r'com\.android\.(?:application|library)[^0-9\n;{}]{0,60}(\d+\.\d+(?:\.\d+)?)',
+                  r'com\.android\.tools\.build:gradle:(\d+\.\d+(?:\.\d+)?)',
+                ):
+                  for m in re.finditer(pat, txt):
+                    av = parse_ver(m.group(1))
+                    if agp_ver is None or av > agp_ver:
+                      agp_ver = av
+                if fn.endswith('.toml'):
+                  for m in re.finditer(r'(?m)^\s*(?:agp|androidGradlePlugin|android-gradle-plugin|android_gradle_plugin)\s*=\s*["\'](\d+\.\d+(?:\.\d+)?)["\']', txt):
+                    av = parse_ver(m.group(1))
+                    if agp_ver is None or av > agp_ver:
+                      agp_ver = av
+
+                if any(tok in txt for tok in ('VERSION_25', 'JavaLanguageVersion.of(25)', 'jvmToolchain(25)')):
+                  java_ver = "25"
+                elif java_ver != "25" and (
+                  any(tok in txt for tok in ('VERSION_21', 'JavaLanguageVersion.of(21)', 'jvmToolchain(21)', 'JVM_21'))
+                  or re.search(r'jvmTarget\s*=\s*["\']21["\']', txt)
+                  or (fn.endswith('.toml') and re.search(r'(?i)\b(?:java|jdk|jvm|jvmToolchain)\s*=\s*["\']?21["\']?', txt))
+                ):
+                  java_ver = "21"
+
+          agp_min_tuple, agp_min_str = min_gradle_for_agp(agp_ver) if agp_ver else ((8, 10, 2), "8.10.2")
+          if wrapper_ver and agp_ver:
+            if wrapper_ver >= agp_min_tuple:
+              gradle_tuple, gradle_str = wrapper_ver, wrapper_str
+            else:
+              gradle_tuple, gradle_str = agp_min_tuple, agp_min_str
+          elif wrapper_ver:
+            gradle_tuple, gradle_str = wrapper_ver, wrapper_str
+          elif agp_ver:
+            gradle_tuple, gradle_str = agp_min_tuple, agp_min_str
+          else:
+            gradle_tuple, gradle_str = (8, 10, 2), "8.10.2"
+
+          use_wrapper = "yes" if (has_wrapper_jar and wrapper_ver is not None and wrapper_ver >= agp_min_tuple) else "no"
+
+          if java_ver is None:
+            if (agp_ver and agp_ver < (5, 0, 0)) or gradle_tuple < (7, 3, 0):
+              java_ver = "11"
+            else:
+              java_ver = "17"
+
+          print("sdks=" + ",".join(sorted(sdks)))
+          print("build_tools=" + ",".join(sorted(build_tools)))
+          print("java_version=" + java_ver)
+          print("gradle_version=" + gradle_str)
+          print("use_wrapper=" + use_wrapper)
+          PYEOF
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ steps.toolchain.outputs.java_version }}
+
+      - name: Set up Android SDK & components
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_ROOT" ]; then
+            mkdir -p "$SDK_ROOT" 2>/dev/null || SDK_ROOT="$RUNNER_TEMP/android-sdk"
+            mkdir -p "$SDK_ROOT"
+          elif [ ! -w "$SDK_ROOT" ]; then
+            sudo chown -R "$(id -u):$(id -g)" "$SDK_ROOT" 2>/dev/null || SDK_ROOT="$RUNNER_TEMP/android-sdk"
+            mkdir -p "$SDK_ROOT"
+          fi
+
+          SDKMGR="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMGR" ] && [ -d "$SDK_ROOT/cmdline-tools" ]; then
+            SDKMGR="$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -z "$SDKMGR" ] && [ -x "$SDK_ROOT/tools/bin/sdkmanager" ]; then
+            SDKMGR="$SDK_ROOT/tools/bin/sdkmanager"
+          fi
+          if [ -z "$SDKMGR" ]; then
+            echo "Downloading Android commandlinetools..."
+            curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o "$RUNNER_TEMP/cmdline-tools.zip"
+            mkdir -p "$SDK_ROOT/cmdline-tools"
+            unzip -q "$RUNNER_TEMP/cmdline-tools.zip" -d "$RUNNER_TEMP/clt"
+            rm -rf "$SDK_ROOT/cmdline-tools/latest"
+            mv "$RUNNER_TEMP/clt/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
+            rm -rf "$RUNNER_TEMP/clt" "$RUNNER_TEMP/cmdline-tools.zip"
+            SDKMGR="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          fi
+
+          [ -x "$SDKMGR" ] || chmod +x "$SDKMGR"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$(dirname "$SDKMGR")" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+
+          { yes || true; } | "$SDKMGR" --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
+          IFS=',' read -ra SDKS <<< "${{ steps.toolchain.outputs.sdks }}"
+          PKGS=("platform-tools" "build-tools;34.0.0" "build-tools;35.0.0")
+          for v in "${SDKS[@]}"; do
+            [ -n "$v" ] && PKGS+=("platforms;android-$v")
+          done
+          { yes || true; } | "$SDKMGR" --sdk_root="$SDK_ROOT" "${PKGS[@]}"
+
+          if [ -n "${{ steps.toolchain.outputs.build_tools }}" ]; then
+            IFS=',' read -ra BTS <<< "${{ steps.toolchain.outputs.build_tools }}"
+            for bt in "${BTS[@]}"; do
+              [ -n "$bt" ] && { yes || true; } | "$SDKMGR" --sdk_root="$SDK_ROOT" "build-tools;$bt" || true
+            done
+          fi
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ steps.toolchain.outputs.gradle_version }}
+
+      - name: Set up Flutter
+        if: steps.detect.outputs.mode == 'flutter'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+
+      - name: Prepare release signing
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_B64 }}
+          KS_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KS_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          PERSIST_DIR="$RUNNER_TEMP/persist-ghbuilder"
+          rm -rf "$PERSIST_DIR"
+          mkdir -p "$PERSIST_DIR/keys" "$PERSIST_DIR/apps"
+
+          META_FILE="$BUILD_DIR/.ghbuilder-meta.json"
+          SIGN_DIR="$BUILD_DIR/.ghbuilder-sign"
+          SAFE_PKG=$(python3 - "$META_FILE" "$PERSIST_DIR" << 'PYEOF'
+          import json, os, re, sys
+          meta_file, persist_dir = sys.argv[1], sys.argv[2]
+          pkg = "default_app"
+          out_fmt = "apk"
+          build_var = "release"
+          force_pkg = ""
+          use_repo_cfg = "no"
+          if os.path.isfile(meta_file):
+            try:
+              data = json.load(open(meta_file, 'r', encoding='utf-8'))
+              if data.get('packageName'):
+                pkg = data['packageName']
+              if data.get('outputFormat') in ('apk', 'aab', 'both'):
+                out_fmt = data['outputFormat']
+              if data.get('buildVariant') in ('release', 'debug'):
+                build_var = data['buildVariant']
+              if data.get('useRepoConfig'):
+                use_repo_cfg = "yes"
+              if data.get('forcePackageName') and use_repo_cfg != "yes":
+                force_pkg = str(data['forcePackageName'])
+              if isinstance(data.get('profile'), dict):
+                slug_raw = str(data.get('profileSlug') or data['profile'].get('id') or pkg)
+                safe_slug = re.sub(r'[^A-Za-z0-9._-]+', '-', slug_raw).strip('-') or 'default_app'
+                open(os.path.join(persist_dir, 'apps', f'{safe_slug}.json'), 'w', encoding='utf-8').write(
+                  json.dumps(data['profile'], ensure_ascii=False, indent=2)
+                )
+            except Exception:
+              pass
+          env_path = os.environ.get('GITHUB_ENV')
+          if env_path:
+            with open(env_path, 'a', encoding='utf-8') as ef:
+              ef.write(f"OUTPUT_FORMAT={out_fmt}\n")
+              ef.write(f"BUILD_VARIANT={build_var}\n")
+              ef.write(f"USE_REPO_CONFIG={use_repo_cfg}\n")
+              if force_pkg:
+                ef.write(f"FORCE_PKG={force_pkg}\n")
+          print(re.sub(r'[^A-Za-z0-9._-]+', '_', pkg) or 'default_app')
+          PYEOF
+          )
+
+          KEY_FILE="$RUNNER_TEMP/release.jks"
+          SAVED_JKS=".ghbuilder/keys/$SAFE_PKG.jks"
+          SAVED_CREDS=".ghbuilder/keys/$SAFE_PKG.json"
+          USED_KEY="no"
+          CREDS_FOR_FP=""
+
+          if [ -f "$SIGN_DIR/release.jks" ] && [ -f "$SIGN_DIR/creds.json" ]; then
+            cp "$SIGN_DIR/release.jks" "$KEY_FILE"
+            cp "$SIGN_DIR/release.jks" "$PERSIST_DIR/keys/$SAFE_PKG.jks"
+            cp "$SIGN_DIR/creds.json" "$PERSIST_DIR/keys/$SAFE_PKG.json"
+            CREDS_FOR_FP="$PERSIST_DIR/keys/$SAFE_PKG.json"
+            python3 - "$SIGN_DIR/creds.json" "$KEY_FILE" << 'PYEOF' >> "$GITHUB_ENV"
+          import json, sys
+          c = json.load(open(sys.argv[1], 'r', encoding='utf-8'))
+          sp, al, kp = str(c.get('storePassword', '')), str(c.get('keyAlias', '')), str(c.get('keyPassword', ''))
+          if sp: print(f"::add-mask::{sp}", file=sys.stderr)
+          if kp: print(f"::add-mask::{kp}", file=sys.stderr)
+          print(f"KS_PATH={sys.argv[2]}")
+          print(f"KS_PASS={sp}")
+          print(f"KS_ALIAS={al}")
+          print(f"KS_KEY_PASS={kp}")
+          print("HAS_KS=yes")
+          PYEOF
+            USED_KEY="yes"
+          elif [ -f "$SAVED_JKS" ] && [ -f "$SAVED_CREDS" ]; then
+            cp "$SAVED_JKS" "$KEY_FILE"
+            cp "$SAVED_CREDS" "$PERSIST_DIR/keys/$SAFE_PKG.json"
+            CREDS_FOR_FP="$PERSIST_DIR/keys/$SAFE_PKG.json"
+            python3 - "$SAVED_CREDS" "$KEY_FILE" << 'PYEOF' >> "$GITHUB_ENV"
+          import json, sys
+          c = json.load(open(sys.argv[1], 'r', encoding='utf-8'))
+          sp, al, kp = str(c.get('storePassword', '')), str(c.get('keyAlias', '')), str(c.get('keyPassword', ''))
+          if sp: print(f"::add-mask::{sp}", file=sys.stderr)
+          if kp: print(f"::add-mask::{kp}", file=sys.stderr)
+          print(f"KS_PATH={sys.argv[2]}")
+          print(f"KS_PASS={sp}")
+          print(f"KS_ALIAS={al}")
+          print(f"KS_KEY_PASS={kp}")
+          print("HAS_KS=yes")
+          PYEOF
+            USED_KEY="yes"
+          elif [ -n "$KS_B64" ]; then
+            printf '%s' "$KS_B64" | base64 -d > "$KEY_FILE"
+            {
+              echo "KS_PATH=$KEY_FILE"
+              echo "KS_PASS=$KS_PASSWORD"
+              echo "KS_ALIAS=$KS_ALIAS"
+              echo "KS_KEY_PASS=$KS_KEY_PASSWORD"
+              echo "HAS_KS=yes"
+            } >> "$GITHUB_ENV"
+            USED_KEY="yes"
+          elif [ -f "$META_FILE" ]; then
+            CREDS_JSON=$(python3 - "$PERSIST_DIR/keys/$SAFE_PKG.json" << 'PYEOF'
+          import json, secrets, sys
+          pw = secrets.token_urlsafe(18)
+          data = {"storePassword": pw, "keyAlias": "ghbuilder_key", "keyPassword": pw}
+          open(sys.argv[1], 'w', encoding='utf-8').write(json.dumps(data))
+          print(pw)
+          PYEOF
+            )
+            echo "::add-mask::$CREDS_JSON"
+            keytool -genkeypair -noprompt \
+              -keystore "$KEY_FILE" \
+              -storepass "$CREDS_JSON" \
+              -alias "ghbuilder_key" \
+              -keypass "$CREDS_JSON" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=$SAFE_PKG,O=GHbuilder,C=US"
+            cp "$KEY_FILE" "$PERSIST_DIR/keys/$SAFE_PKG.jks"
+            CREDS_FOR_FP="$PERSIST_DIR/keys/$SAFE_PKG.json"
+            {
+              echo "KS_PATH=$KEY_FILE"
+              echo "KS_PASS=$CREDS_JSON"
+              echo "KS_ALIAS=ghbuilder_key"
+              echo "KS_KEY_PASS=$CREDS_JSON"
+              echo "HAS_KS=yes"
+            } >> "$GITHUB_ENV"
+            USED_KEY="yes"
+          fi
+
+          if [ -f "$KEY_FILE" ] && [ -n "$CREDS_FOR_FP" ] && [ -f "$CREDS_FOR_FP" ]; then
+            python3 - "$KEY_FILE" "$CREDS_FOR_FP" << 'PYEOF'
+          import json, re, subprocess, sys
+          kf, cf = sys.argv[1], sys.argv[2]
+          try:
+            c = json.load(open(cf, 'r', encoding='utf-8'))
+            sp = str(c.get('storePassword', ''))
+            al = str(c.get('keyAlias', ''))
+            args = ['keytool', '-list', '-v', '-keystore', kf, '-storepass', sp]
+            if al:
+              args += ['-alias', al]
+            out = subprocess.check_output(args, stderr=subprocess.STDOUT, text=True)
+            m1 = re.search(r'SHA1:\s*([0-9A-Fa-f:]+)', out)
+            m2 = re.search(r'SHA256:\s*([0-9A-Fa-f:]+)', out)
+            if m1: c['sha1'] = m1.group(1).upper()
+            if m2: c['sha256'] = m2.group(1).upper()
+            open(cf, 'w', encoding='utf-8').write(json.dumps(c, ensure_ascii=False))
+          except Exception as exc:
+            print(f"Fingerprint inspect skipped: {exc}")
+          PYEOF
+          fi
+
+          FB_JSON="$BUILD_DIR/.ghbuilder-firebase/google-services.json"
+          if [ -f "$FB_JSON" ] && [ "${{ steps.detect.outputs.mode }}" != "webview" ]; then
+            if [ -d "${{ steps.detect.outputs.target_dir }}/app" ] && [ ! -f "${{ steps.detect.outputs.target_dir }}/app/google-services.json" ]; then
+              cp "$FB_JSON" "${{ steps.detect.outputs.target_dir }}/app/google-services.json"
+            elif [ -d "${{ steps.detect.outputs.target_dir }}/android/app" ] && [ ! -f "${{ steps.detect.outputs.target_dir }}/android/app/google-services.json" ]; then
+              cp "$FB_JSON" "${{ steps.detect.outputs.target_dir }}/android/app/google-services.json"
+            fi
+          fi
+          echo "Signing prepared: $USED_KEY (pkg=$SAFE_PKG)"
+
+      - name: Prepare web bundle
+        if: steps.detect.outputs.mode == 'webview'
+        run: |
+          set -euo pipefail
+          WWW="${{ steps.detect.outputs.target_dir }}/app/src/main/assets/www"
+          if [ ! -d "$WWW" ] || [ -z "$(ls -A "$WWW" 2>/dev/null)" ]; then
+            exit 0
+          fi
+
+          if [ -f "$WWW/package.json" ] && [ ! -f "$WWW/dist/index.html" ] && [ ! -f "$WWW/build/index.html" ] && [ ! -f "$WWW/out/index.html" ]; then
+            HAS_BUILD=$(python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); print("yes" if isinstance(p.get("scripts"), dict) and "build" in p["scripts"] else "no")' "$WWW/package.json" 2>/dev/null || echo "no")
+            if [ "$HAS_BUILD" = "yes" ]; then
+              WEBTMP="$RUNNER_TEMP/web-build"
+              rm -rf "$WEBTMP"
+              cp -a "$WWW" "$WEBTMP"
+              if (cd "$WEBTMP" && npm install --no-audit --no-fund --legacy-peer-deps && npm run build); then
+                for outdir in dist build out; do
+                  if [ -f "$WEBTMP/$outdir/index.html" ]; then
+                    rm -rf "$WWW"
+                    mkdir -p "$WWW"
+                    cp -a "$WEBTMP/$outdir"/. "$WWW"/
+                    break
+                  fi
+                done
+              fi
+            fi
+          fi
+
+          python3 - "$WWW" << 'PYEOF'
+          import os, re, shutil, sys
+          www = os.path.abspath(sys.argv[1])
+          if not os.path.isfile(os.path.join(www, 'index.html')):
+            preferred = ('dist', 'build', 'www', 'public', 'out', 'docs')
+            chosen = None
+            for p in preferred:
+              cand = os.path.join(www, p)
+              if os.path.isfile(os.path.join(cand, 'index.html')):
+                chosen = cand
+                break
+            if not chosen:
+              hits = []
+              htmls = []
+              for dp, dns, fns in os.walk(www):
+                dns[:] = [d for d in sorted(dns) if d not in ('node_modules', '.git')]
+                depth = len(os.path.relpath(dp, www).split(os.sep))
+                if 'index.html' in fns:
+                  hits.append((depth, dp))
+                for fn in sorted(fns):
+                  if fn.lower().endswith(('.html', '.htm')):
+                    htmls.append((depth, dp, fn))
+              if hits:
+                hits.sort()
+                chosen = hits[0][1]
+              elif htmls:
+                htmls.sort()
+                shutil.copy2(os.path.join(htmls[0][1], htmls[0][2]), os.path.join(www, 'index.html'))
+            if chosen and chosen != www:
+              tmp = www + '_promoted'
+              shutil.rmtree(tmp, ignore_errors=True)
+              shutil.copytree(chosen, tmp)
+              shutil.rmtree(www)
+              shutil.move(tmp, www)
+            elif not os.path.isfile(os.path.join(www, 'index.html')):
+              items = []
+              for dp, dns, fns in os.walk(www):
+                dns[:] = [d for d in sorted(dns) if d not in ('node_modules', '.git')]
+                for fn in sorted(fns):
+                  rel = os.path.relpath(os.path.join(dp, fn), www).replace(os.sep, '/')
+                  items.append(f'<li><a href="{rel}">{rel}</a></li>')
+              with open(os.path.join(www, 'index.html'), 'w', encoding='utf-8') as f:
+                f.write('<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>App</title></head><body><h2>Files</h2><ul>' + ''.join(items) + '</ul></body></html>')
+
+          idx = os.path.join(www, 'index.html')
+          if os.path.isfile(idx):
+            txt = open(idx, 'r', encoding='utf-8', errors='ignore').read()
+            patched = re.sub(r'\b(src|href)=(["\'])/(?!/)', r'\1=\2./', txt)
+            if patched != txt:
+              open(idx, 'w', encoding='utf-8').write(patched)
+          PYEOF
+
+      - name: Build APK
+        id: build_apk
+        run: |
+          set -euo pipefail
+          MODE="${{ steps.detect.outputs.mode }}"
+          TARGET="${{ steps.detect.outputs.target_dir }}"
+          ROOT_DIR="${{ steps.detect.outputs.root_dir }}"
+          USE_WRAPPER="${{ steps.toolchain.outputs.use_wrapper }}"
+          export GRADLE_OPTS="-Dorg.gradle.jvmargs=-Xmx4096m -Dfile.encoding=UTF-8"
+
+          OUT_FMT="${OUTPUT_FORMAT:-apk}"
+          BUILD_VAR="${BUILD_VARIANT:-release}"
+
+          if [ -f "$TARGET/GHBuilderSeal.java" ] && [ -f "$TARGET/ghbuilder-vault-seal.json" ]; then
+            (cd "$TARGET" && java GHBuilderSeal.java && rm -f GHBuilderSeal.java ghbuilder-vault-seal.json)
+          fi
+
+          if [ "$MODE" = "flutter" ]; then
+            cd "$TARGET"
+            flutter pub get
+            if [ "$OUT_FMT" = "apk" ] || [ "$OUT_FMT" = "both" ]; then
+              if [ "$BUILD_VAR" = "debug" ]; then
+                flutter build apk --debug
+              else
+                flutter build apk --release || flutter build apk --debug
+              fi
+            fi
+            if [ "$OUT_FMT" = "aab" ] || [ "$OUT_FMT" = "both" ]; then
+              flutter build appbundle --release
+            fi
+            exit 0
+          fi
+
+          if [ "$MODE" = "native" ]; then
+            if [ -f "$ROOT_DIR/package.json" ] && [ ! -d "$ROOT_DIR/node_modules" ]; then
+              (cd "$ROOT_DIR" && npm install --no-audit --no-fund --legacy-peer-deps) || true
+            fi
+            cd "$TARGET"
+            SDK_DIR="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+            rm -f local.properties
+            printf 'sdk.dir=%s\n' "$SDK_DIR" > local.properties
+            if [ "$ROOT_DIR" != "$TARGET" ] && [ -d "$ROOT_DIR" ]; then
+              rm -f "$ROOT_DIR/local.properties"
+              printf 'sdk.dir=%s\n' "$SDK_DIR" > "$ROOT_DIR/local.properties"
+            fi
+
+            FALLBACK_KS="$RUNNER_TEMP/ghbuilder-debug.jks"
+            if [ ! -f "$FALLBACK_KS" ]; then
+              keytool -genkeypair -noprompt -keystore "$FALLBACK_KS" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1 || true
+            fi
+
+            INIT_GRADLE="$RUNNER_TEMP/ghbuilder-init.gradle"
+            cat > "$INIT_GRADLE" << 'INITEOF'
+          def fixSigning = { dsl ->
+              try {
+                  def runnerTemp = System.getenv("RUNNER_TEMP") ?: System.getProperty("java.io.tmpdir")
+                  def fallbackKs = new File(runnerTemp, "ghbuilder-debug.jks")
+                  def ksPath = System.getenv("KS_PATH")
+                  def hasReleaseKs = ksPath != null && !ksPath.trim().isEmpty() && new File(ksPath).exists()
+                  try {
+                      dsl.signingConfigs.each { sc ->
+                          try {
+                              def isRel = sc.name != null && sc.name.toLowerCase().contains("release")
+                              if (hasReleaseKs && isRel) {
+                                  sc.storeFile = new File(ksPath)
+                                  sc.storePassword = System.getenv("KS_PASS")
+                                  sc.keyAlias = System.getenv("KS_ALIAS")
+                                  sc.keyPassword = System.getenv("KS_KEY_PASS")
+                              } else if (sc.storeFile == null || !sc.storeFile.exists()) {
+                                  if (fallbackKs.exists()) {
+                                      sc.storeFile = fallbackKs
+                                      sc.storePassword = "android"
+                                      sc.keyAlias = "androiddebugkey"
+                                      sc.keyPassword = "android"
+                                  }
+                              }
+                          } catch (Throwable ignored) {}
+                      }
+                  } catch (Throwable ignored) {}
+                  def forcePkg = System.getenv("FORCE_PKG")
+                  if (forcePkg != null && !forcePkg.trim().isEmpty()) {
+                      try { dsl.defaultConfig.applicationId = forcePkg.trim() } catch (Throwable ignored) {}
+                  }
+                  try {
+                      dsl.lint.abortOnError = false
+                      dsl.lint.checkReleaseBuilds = false
+                  } catch (Throwable ignored) {}
+                  if (System.getenv("GHB_BUNDLE_TASK") == "1") {
+                      try { dsl.splits.abi.enable = false } catch (Throwable ignored) {}
+                      try { dsl.splits.density.enable = false } catch (Throwable ignored) {}
+                  }
+              } catch (Throwable ignored) {}
+          }
+
+          allprojects { proj ->
+              ["com.android.application", "com.android.dynamic-feature"].each { pluginId ->
+                  proj.plugins.withId(pluginId) {
+                      try {
+                          def ac = proj.extensions.findByName("androidComponents")
+                          if (ac != null) {
+                              ac.finalizeDsl { dsl ->
+                                  fixSigning(dsl)
+                                  try {
+                                      return Class.forName("kotlin.Unit").getField("INSTANCE").get(null)
+                                  } catch (Throwable ignored) {
+                                      return null
+                                  }
+                              }
+                          }
+                      } catch (Throwable ignored) {}
+
+                      try {
+                          proj.afterEvaluate {
+                              def androidExt = proj.extensions.findByName("android")
+                              if (androidExt != null) {
+                                  fixSigning(androidExt)
+                              }
+                          }
+                      } catch (Throwable ignored) {}
+                  }
+              }
+          }
+          INITEOF
+
+            GRAD_LOG="$RUNNER_TEMP/gradle.log"
+
+            recover_missing_files() {
+              python3 - "$GRAD_LOG" "$FALLBACK_KS" << 'PYEOF'
+          import os, re, shutil, sys
+          log_path, ks_path = sys.argv[1], sys.argv[2]
+          if not os.path.isfile(log_path) or not os.path.isfile(ks_path):
+            sys.exit(1)
+          txt = open(log_path, 'r', errors='ignore').read()
+          changed = False
+          for m in re.finditer(r"Keystore file ['\"]([^'\"]+)['\"] not found", txt):
+            p = m.group(1)
+            if not os.path.exists(p):
+              os.makedirs(os.path.dirname(os.path.abspath(p)), exist_ok=True)
+              shutil.copy2(ks_path, p)
+              print(f"Created fallback keystore at {p}")
+              changed = True
+          for m in re.finditer(r"([^\s'\"()]+\.properties)\s*\(No such file or directory\)", txt):
+            p = m.group(1)
+            if not os.path.exists(p):
+              os.makedirs(os.path.dirname(os.path.abspath(p)), exist_ok=True)
+              with open(p, 'w') as f:
+                f.write(
+                  f"storeFile={ks_path}\nstorePassword=android\nkeyAlias=androiddebugkey\nkeyPassword=android\n"
+                  f"RELEASE_STORE_FILE={ks_path}\nRELEASE_STORE_PASSWORD=android\nRELEASE_KEY_ALIAS=androiddebugkey\nRELEASE_KEY_PASSWORD=android\n"
+                )
+              print(f"Created fallback properties at {p}")
+              changed = True
+          sys.exit(0 if changed else 1)
+          PYEOF
+            }
+
+            invoke_gradle() {
+              local bin="$1"
+              local task="$2"
+              local extra=()
+              case "$task" in *bundle*|*Bundle*) extra+=(-PghbNoAbiSplit=true) ;; esac
+              set +e
+              "$bin" "$task" "${extra[@]}" --init-script "$INIT_GRADLE" --no-daemon --console=plain 2>&1 | tee "$GRAD_LOG"
+              local rc=${PIPESTATUS[0]}
+              set -e
+              return "$rc"
+            }
+
+            run_gradle() {
+              local task="$1"
+              if [ "$USE_WRAPPER" = "yes" ] && [ -f "./gradlew" ]; then
+                sed -i 's/\r$//' gradlew
+                chmod +x gradlew
+                if invoke_gradle "./gradlew" "$task"; then
+                  return 0
+                fi
+                if recover_missing_files && invoke_gradle "./gradlew" "$task"; then
+                  return 0
+                fi
+              fi
+              if invoke_gradle "gradle" "$task"; then
+                return 0
+              fi
+              if recover_missing_files && invoke_gradle "gradle" "$task"; then
+                return 0
+              fi
+              return 1
+            }
+
+            if [ "$OUT_FMT" = "apk" ] || [ "$OUT_FMT" = "both" ]; then
+              if [ "$HAS_KS" = "yes" ] && [ "$BUILD_VAR" != "debug" ]; then
+                run_gradle assembleRelease || run_gradle assembleDebug || run_gradle :app:assembleDebug
+              else
+                run_gradle assembleDebug || run_gradle :app:assembleDebug || run_gradle assembleRelease
+              fi
+            fi
+            if [ "$OUT_FMT" = "aab" ] || [ "$OUT_FMT" = "both" ]; then
+              GHB_BUNDLE_TASK=1 run_gradle bundleRelease || GHB_BUNDLE_TASK=1 run_gradle :app:bundleRelease
+            fi
+            exit 0
+          fi
+
+          if [ "$OUT_FMT" = "apk" ] || [ "$OUT_FMT" = "both" ]; then
+            if [ "$HAS_KS" = "yes" ] && [ "$BUILD_VAR" != "debug" ]; then
+              gradle -p "$TARGET" assembleRelease --no-daemon --console=plain
+            else
+              gradle -p "$TARGET" assembleDebug --no-daemon --console=plain
+            fi
+          fi
+          if [ "$OUT_FMT" = "aab" ] || [ "$OUT_FMT" = "both" ]; then
+            gradle -p "$TARGET" bundleRelease -PghbNoAbiSplit=true --no-daemon --console=plain
+          fi
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TARGET="${{ steps.detect.outputs.target_dir }}"
+          ROOT_DIR="${{ steps.detect.outputs.root_dir }}"
+          OUT_FMT="${OUTPUT_FORMAT:-apk}"
+
+          find_artifact() {
+            local ext="$1"
+            python3 - "$ext" "$TARGET" "$ROOT_DIR" << 'PYEOF'
+          import os, sys
+          ext = sys.argv[1]
+          cands = []
+          for base in sys.argv[2:]:
+            if not base or not os.path.isdir(base):
+              continue
+            for dp, _, fns in os.walk(base):
+              for fn in fns:
+                low = fn.lower()
+                if not low.endswith(ext) or low.endswith('-androidtest.apk') or low.endswith('-test.apk'):
+                  continue
+                fp = os.path.join(dp, fn)
+                score = 0
+                if 'unaligned' in low: score += 10
+                if 'unsigned' in low: score += 5
+                if 'universal' in low: score -= 3
+                if 'release' in low: score -= 2
+                elif 'debug' in low: score -= 1
+                cands.append((score, fp))
+          cands.sort()
+          print(cands[0][1] if cands else '')
+          PYEOF
+          }
+
+          OUT_BASE=$(python3 - "$BUILD_DIR/.ghbuilder-meta.json" "$TARGET" "$ROOT_DIR" << 'PYEOF'
+          import json, os, re, sys, xml.etree.ElementTree as ET
+          meta_file, target, root_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+          app_name = ''
+          ver_name = ''
+          ver_code = ''
+          pkg = ''
+          if os.path.isfile(meta_file):
+            try:
+              data = json.load(open(meta_file, 'r', encoding='utf-8'))
+              prof = data.get('profile') if isinstance(data.get('profile'), dict) else {}
+              app_name = str(data.get('appName') or prof.get('appName') or '').strip()
+              ver_name = str(data.get('versionName') or prof.get('versionName') or '').strip()
+              ver_code = str(prof.get('versionCode') or '').strip()
+              pkg = str(data.get('packageName') or prof.get('packageName') or '').strip()
+            except Exception:
+              pass
+
+          for base in (target, root_dir):
+            if not base or not os.path.isdir(base):
+              continue
+            if not app_name:
+              for rel in ('app/src/main/res/values/strings.xml', 'src/main/res/values/strings.xml', 'android/app/src/main/res/values/strings.xml'):
+                sp = os.path.join(base, rel)
+                if os.path.isfile(sp):
+                  try:
+                    tree = ET.parse(sp)
+                    for el in tree.getroot().findall('string'):
+                      if el.attrib.get('name') == 'app_name' and el.text:
+                        app_name = el.text.strip()
+                        break
+                  except Exception:
+                    pass
+                if app_name:
+                  break
+            if not ver_name:
+              for rel in ('app/build.gradle', 'app/build.gradle.kts', 'build.gradle', 'build.gradle.kts', 'android/app/build.gradle', 'android/app/build.gradle.kts'):
+                gp = os.path.join(base, rel)
+                if os.path.isfile(gp):
+                  try:
+                    txt = open(gp, 'r', errors='ignore').read()
+                    m = re.search(r'versionName\s*(?:=|\s)\s*["\']([^"\']+)["\']', txt)
+                    if m:
+                      ver_name = m.group(1).strip()
+                      break
+                  except Exception:
+                    pass
+            if not app_name or not ver_name:
+              pp = os.path.join(base, 'pubspec.yaml')
+              if os.path.isfile(pp):
+                try:
+                  txt = open(pp, 'r', errors='ignore').read()
+                  if not app_name:
+                    m = re.search(r'(?m)^name:\s*([^\s#]+)', txt)
+                    if m: app_name = m.group(1).strip()
+                  if not ver_name:
+                    m = re.search(r'(?m)^version:\s*([^\s+#]+)', txt)
+                    if m: ver_name = m.group(1).strip()
+                except Exception:
+                  pass
+
+          def clean_seg(val, fallback):
+            s = re.sub(r'[\s+]+', '-', str(val or '').strip())
+            s = re.sub(r'[^A-Za-z0-9._-]+', '', s)
+            s = re.sub(r'-{2,}', '-', s).strip('.-_')
+            return s or fallback
+
+          pkg_fallback = clean_seg(pkg, 'App')
+          safe_name = clean_seg(app_name, pkg_fallback)
+          ver_fallback = f'v{ver_code}' if ver_code else '1.0.0'
+          safe_ver = clean_seg(ver_name, ver_fallback)
+          print(f"{safe_name}-GHbuilder-{safe_ver}")
+          PYEOF
+          )
+
+          ASSETS=()
+          if [ "$OUT_FMT" = "apk" ] || [ "$OUT_FMT" = "both" ]; then
+            APK=$(find_artifact ".apk")
+            if [ -n "$APK" ] && [ -f "$APK" ]; then
+              OUT_APK="$RUNNER_TEMP/${OUT_BASE}.apk"
+              cp "$APK" "$OUT_APK"
+              ASSETS+=("$OUT_APK")
+            fi
+          fi
+          if [ "$OUT_FMT" = "aab" ] || [ "$OUT_FMT" = "both" ]; then
+            AAB=$(find_artifact ".aab")
+            if [ -n "$AAB" ] && [ -f "$AAB" ]; then
+              OUT_AAB="$RUNNER_TEMP/${OUT_BASE}.aab"
+              cp "$AAB" "$OUT_AAB"
+              if [ "${HAS_KS:-no}" = "yes" ] && ! jarsigner -verify "$OUT_AAB" >/dev/null 2>&1; then
+                jarsigner -keystore "$KS_PATH" -storepass "$KS_PASS" -keypass "$KS_KEY_PASS" -sigalg SHA256withRSA -digestalg SHA-256 "$OUT_AAB" "$KS_ALIAS"
+              fi
+              ASSETS+=("$OUT_AAB")
+            fi
+          fi
+
+          MAP_FILE=$(find_artifact "mapping.txt")
+          if [ -n "$MAP_FILE" ] && [ -f "$MAP_FILE" ]; then
+            OUT_MAP="$RUNNER_TEMP/mapping-$BUILD_ID.txt"
+            cp "$MAP_FILE" "$OUT_MAP"
+            ASSETS+=("$OUT_MAP")
+          fi
+
+          if [ "${#ASSETS[@]}" -eq 0 ]; then
+            echo "::error::কোনো APK/AAB আউটপুট পাওয়া যায়নি"
+            exit 1
+          fi
+
+          git config user.name "ghbuilder-bot"
+          git config user.email "ghbuilder-bot@users.noreply.github.com"
+
+          BLOB_META="{}"
+          BLOB_ARGS=()
+          TMP_IDX="$RUNNER_TEMP/ghb-asset.idx"
+          rm -f "$TMP_IDX"
+          MAX_BLOB=$((95 * 1024 * 1024))
+          if [ -n "${OUT_APK:-}" ] && [ -f "$OUT_APK" ]; then
+            SZ=$(wc -c < "$OUT_APK" | tr -d ' ')
+            if [ "$SZ" -le "$MAX_BLOB" ]; then
+              if SHA=$(git hash-object -w "$OUT_APK") && GIT_INDEX_FILE="$TMP_IDX" git update-index --add --cacheinfo "100644,$SHA,$(basename "$OUT_APK")"; then
+                BLOB_ARGS+=(apk "$SHA")
+              else
+                echo "::warning::APK blob indexing skipped"
+              fi
+            fi
+          fi
+          if [ -n "${OUT_AAB:-}" ] && [ -f "$OUT_AAB" ]; then
+            SZ=$(wc -c < "$OUT_AAB" | tr -d ' ')
+            if [ "$SZ" -le "$MAX_BLOB" ]; then
+              if SHA=$(git hash-object -w "$OUT_AAB") && GIT_INDEX_FILE="$TMP_IDX" git update-index --add --cacheinfo "100644,$SHA,$(basename "$OUT_AAB")"; then
+                BLOB_ARGS+=(aab "$SHA")
+              else
+                echo "::warning::AAB blob indexing skipped"
+              fi
+            fi
+          fi
+          if [ "${#BLOB_ARGS[@]}" -gt 0 ]; then
+            if TREE_SHA=$(GIT_INDEX_FILE="$TMP_IDX" git write-tree) && \
+               COMMIT_SHA=$(printf 'GHbuilder release assets %s\n' "$BUILD_ID" | \
+                 GIT_AUTHOR_NAME="ghbuilder-bot" \
+                 GIT_AUTHOR_EMAIL="ghbuilder-bot@users.noreply.github.com" \
+                 GIT_COMMITTER_NAME="ghbuilder-bot" \
+                 GIT_COMMITTER_EMAIL="ghbuilder-bot@users.noreply.github.com" \
+                 git commit-tree "$TREE_SHA") && \
+               git push --force -q origin "$COMMIT_SHA:refs/ghbuilder/build-$BUILD_ID"; then
+              BLOB_META=$(python3 -c 'import json,sys; it=iter(sys.argv[1:]); print(json.dumps(dict(zip(it,it)), separators=(",",":")))' "${BLOB_ARGS[@]}")
+            else
+              echo "::warning::Release asset git blob caching skipped; direct release download remains available"
+            fi
+          fi
+          rm -f "$TMP_IDX"
+
+          REL_NOTES="GHbuilder দিয়ে তৈরি"
+          if [ "$BLOB_META" != "{}" ]; then
+            REL_NOTES="${REL_NOTES}"$'\n'"<!-- ghbuilder-blobs:${BLOB_META} -->"
+          fi
+          REL_TITLE="${RUN_LABEL:-build-$BUILD_ID}"
+          gh release delete "build-$BUILD_ID" -y >/dev/null 2>&1 || true
+          gh release create "build-$BUILD_ID" "${ASSETS[@]}" \
+            --title "$REL_TITLE" \
+            --notes "$REL_NOTES" \
+            --target "$GITHUB_SHA"
+
+      - name: Remove build sources from repository
+        if: always()
+        env:
+          BUILD_OUTCOME: ${{ steps.build_apk.outcome }}
+        run: |
+          git config user.name "ghbuilder-bot"
+          git config user.email "ghbuilder-bot@users.noreply.github.com"
+
+          PERSIST_DIR="$RUNNER_TEMP/persist-ghbuilder"
+          HAS_PERSIST="no"
+          if [ "$BUILD_OUTCOME" = "success" ] && [ -d "$PERSIST_DIR" ]; then
+            if [ -n "$(ls -A "$PERSIST_DIR/keys" 2>/dev/null)" ] || [ -n "$(ls -A "$PERSIST_DIR/apps" 2>/dev/null)" ]; then
+              HAS_PERSIST="yes"
+            fi
+          fi
+
+          for attempt in 1 2 3; do
+            git pull --rebase -q origin "$GITHUB_REF_NAME" || git rebase --abort >/dev/null 2>&1 || true
+            if [ -d "$BUILD_DIR" ]; then
+              git rm -r -q "$BUILD_DIR" || true
+            fi
+            if [ "$HAS_PERSIST" = "yes" ]; then
+              mkdir -p .ghbuilder/keys .ghbuilder/apps
+              cp -a "$PERSIST_DIR/keys"/. .ghbuilder/keys/ 2>/dev/null || true
+              cp -a "$PERSIST_DIR/apps"/. .ghbuilder/apps/ 2>/dev/null || true
+              git add .ghbuilder
+            fi
+            if git diff --cached --quiet; then
+              echo "পরিবর্তন নেই"
+              exit 0
+            fi
+            git commit -q -m "cleanup ${RUN_LABEL:-$BUILD_ID}"
+            if git push -q origin "HEAD:$GITHUB_REF_NAME"; then
+              echo "সোর্স ফাইল পরিষ্কার ও কী সংরক্ষিত হয়েছে"
+              exit 0
+            fi
+            git reset -q --hard HEAD~1 || true
+            sleep 3
+          done
+          echo "::warning::পরিষ্কার কমিট push করা যায়নি"
